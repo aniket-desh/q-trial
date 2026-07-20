@@ -1,0 +1,17 @@
+# Data + training outputs
+data/
+runs/
+*.pt
+*.log
+*.out
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Misc
+.DS_Store
+.claude/
