@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Train the whole zoo, one model per GPU at a time.
 #
-#   ./sweep.sh                        # all configs across every visible GPU
-#   NGPU=4 ./sweep.sh                 # limit to 4 GPUs
+#   ./sweep.sh                        # all configs across GPUs 0-3
+#   NGPU=2 ./sweep.sh                 # use fewer GPUs
 #   ./sweep.sh --epochs 0.05          # smoke test: extra args pass through to train.py
 #
 # Configs already holding a result.json are skipped, so re-running resumes.
 
 OUT=${OUT:-runs}
-NGPU=${NGPU:-$(nvidia-smi -L | wc -l)}
+NGPU=${NGPU:-4}
 
 mkdir -p "$OUT"
 python zoo.py > "$OUT/zoo.tsv"

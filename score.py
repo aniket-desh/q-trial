@@ -17,9 +17,42 @@ would confound generalization with how far they trained.
 import argparse, glob, json, math, os
 from collections import defaultdict
 
-import torch
+from measures import (
+    FRT_DRIFT_MAX, FRT_NULL_ROLLS, FRT_PROTOCOL_PATH, FRT_TRACE_KL_MAX,
+    MEASURE_CACHE_FILENAME, MEASURE_ERROR_FILENAME,
+    MEASURE_VERSION, RCT_ANCHORS, RCT_LEAKAGE_MAX, RCT_PACKET_KL_MAX,
+    SP3_PROTOCOL_PATH, SP_ALIGNED_GAIN_MIN, SP_FOLD_DELTA_MAX,
+    SP_SEED_DELTA_MAX, SP_STAT_ERROR_MAX, SP_TARGET_ENERGY_MIN, _file_id,
+    _fr_protocol, _sp3_protocol,
+)
 
-from measures import MEASURES
+LEGACY_VERSIONS = (2, 3, 4, 5, 6)
+HISTORICAL_NAMES = ["n_params", "weight_norm", "distill_xgap", "causal_codec",
+                    "semantic_interface_deficit", "semantic_reference_delta",
+                    "dense_interface_deficit"]
+FRONTIER_NEEDED = [
+    "frontier_distortion", "frontier_seed_delta", "frontier_fold_delta",
+    "frontier_null_margin", "frontier_tail_ratio",
+    "frontier_unavailable_fraction", "frontier_packet_kl",
+    "frontier_trace_kl", "frontier_marginal_leakage",
+    "frontier_source_marginal_drift", "frontier_packet_bits",
+    "frontier_tier_2x128", "frontier_tier_4x256",
+    "frontier_tier_8x512", "frontier_tier_12x768"]
+SPECTRAL_NEEDED = [
+    "spectral_v3_matched_margin", "spectral_v3_seed_delta",
+    "spectral_v3_fold_delta", "spectral_v3_source_selected_ratio",
+    "spectral_v3_epiplexity_ratio", "spectral_v3_residual_ratio",
+    "spectral_v3_null_gain", "spectral_v3_dark_room_energy",
+    "spectral_v3_stat_mse_error", "spectral_v3_packet_bits",
+    "spectral_v3_width_64", "spectral_v3_width_128",
+    "spectral_v3_width_256", "spectral_v3_width_512",
+    "spectral_v3_width_1024"]
+CURRENT_SCORE_NAMES = [
+    "frontier_distortion", "frontier_tail_ratio",
+    "frontier_tier_2x128", "frontier_tier_4x256",
+    "frontier_tier_8x512", "frontier_tier_12x768",
+    "spectral_v3_matched_margin"]
+MEASURE_NAMES = HISTORICAL_NAMES + CURRENT_SCORE_NAMES
 
 # The size axis moves n_layer, n_embd and n_head together, so n_layer stands in for it.
 AXES = ["n_layer", "lr", "total_batch_size", "weight_decay"]
@@ -60,12 +93,141 @@ def granulated_tau(runs, measure, val_loss):
     return per_axis, (sum(finite) / len(finite) if finite else float("nan"))
 
 
+def _finite(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) \
+        and math.isfinite(value)
+
+
+def _require(condition, message):
+    if not condition:
+        raise SystemExit(f"{message}; validation remains unopened")
+
+
+def _median(values):
+    values = sorted(values)
+    return (values[len(values) // 2 - 1] + values[len(values) // 2]) / 2
+
+
+def _split_tau(rows, mean_name, delta_name):
+    mean = [row[mean_name] for row in rows]
+    delta = [row[delta_name] for row in rows]
+    return kendall_tau([x + d / 2 for x, d in zip(mean, delta)],
+                       [x - d / 2 for x, d in zip(mean, delta)])
+
+
+def _anchor_gates(frontier, spectral):
+    roll = frontier.get("strongest_roll")
+    fs = [item.get("summaries", {}).get(roll, {})
+          for item in frontier.get("diagnostics", [])]
+    _require(roll in FRT_NULL_ROLLS and len(fs) == len(RCT_ANCHORS)
+             and all(_finite(s.get("null_margin")) and s["null_margin"] > 0 for s in fs),
+             "frontier anchor gate failed")
+    ss = [item.get("summary", {}) for item in spectral.get("diagnostics", [])]
+    _require(_finite(spectral.get("uY")) and spectral["uY"] > 0
+             and len(ss) == len(RCT_ANCHORS)
+             and all(_finite(s.get("matched_gain"))
+                     and s["matched_gain"] >= SP_ALIGNED_GAIN_MIN
+                     and abs(s.get("spectral_v3_seed_delta", math.inf)) <= SP_SEED_DELTA_MAX
+                     and abs(s.get("spectral_v3_fold_delta", math.inf)) <= SP_FOLD_DELTA_MAX
+                     and s.get("spectral_v3_stat_mse_error", math.inf) <= SP_STAT_ERROR_MAX
+                     for s in ss), "spectral anchor gate failed")
+
+
+def check_reliability(runs_dir):
+    """Run every current TRAIN-only gate before this process opens result.json."""
+    try:
+        frontier, spectral = _fr_protocol(), _sp3_protocol()
+    except RuntimeError as exc:
+        raise SystemExit(f"{exc}; validation remains unopened") from exc
+    _anchor_gates(frontier, spectral)
+    _require(spectral["runtime"] == frontier["runtime"],
+             "frontier/spectral runtime mismatch")
+    context = {
+        "contextual_frontier_protocol_v9": _file_id(FRT_PROTOCOL_PATH),
+        "spectral_epiplexity_protocol_v3": _file_id(SP3_PROTOCOL_PATH),
+    }
+    model_dirs = {os.path.dirname(path) for path in
+                  glob.glob(os.path.join(runs_dir, "*", "model.pt"))}
+    _require(len(model_dirs) == 24, f"expected 24 model checkpoints, found {len(model_dirs)}")
+    cache_paths = sorted(glob.glob(os.path.join(runs_dir, "*", MEASURE_CACHE_FILENAME)))
+    _require(len(cache_paths) == 24, f"expected 24 current caches, found {len(cache_paths)}")
+    caches = {}
+    for path in cache_paths:
+        run_dir = os.path.dirname(path)
+        model = _file_id(os.path.join(run_dir, "model.pt"))
+        cache = json.load(open(path))
+        _require(cache.get("version") == MEASURE_VERSION and cache.get("model") == model
+                 and cache.get("context") == context, f"stale current cache {path}")
+        values = cache.get("values", {})
+        needed = FRONTIER_NEEDED + SPECTRAL_NEEDED
+        _require(all(name in values and _finite(values[name]) for name in needed),
+                 f"missing or non-finite current values in {path}")
+        values = {name: float(values[name]) for name in needed}
+        _require(values["frontier_distortion"] >= 0
+                 and values["frontier_tail_ratio"] >= 0
+                 and all(values[name] >= 0 for name in FRONTIER_NEEDED[-4:])
+                 and 0 <= values["frontier_unavailable_fraction"] <= 1
+                 and 0 <= values["frontier_packet_kl"] <= RCT_PACKET_KL_MAX
+                 and 0 <= values["frontier_trace_kl"] <= FRT_TRACE_KL_MAX
+                 and 0 <= values["frontier_marginal_leakage"] <= RCT_LEAKAGE_MAX
+                 and 0 <= values["frontier_source_marginal_drift"] <= FRT_DRIFT_MAX
+                 and values["frontier_packet_bits"] > 0,
+                 f"frontier candidate gate failed in {path}")
+        _require(values["spectral_v3_source_selected_ratio"] >= 0
+                 and values["spectral_v3_epiplexity_ratio"] >= 0
+                 and values["spectral_v3_residual_ratio"] >= 0
+                 and all(values[name] >= 0 for name in SPECTRAL_NEEDED[-5:])
+                 and values["spectral_v3_dark_room_energy"] > SP_TARGET_ENERGY_MIN
+                 and 0 <= values["spectral_v3_stat_mse_error"] <= SP_STAT_ERROR_MAX
+                 and values["spectral_v3_packet_bits"] > 0
+                 and values["spectral_v3_packet_bits"] == values["frontier_packet_bits"],
+                 f"spectral candidate gate failed in {path}")
+        error_path = os.path.join(run_dir, MEASURE_ERROR_FILENAME)
+        _require(not os.path.exists(error_path), f"measure error marker exists {error_path}")
+        caches[run_dir] = values
+    _require(set(caches) == model_dirs,
+             "cache set does not exactly match the 24 model checkpoints")
+    rows = [caches[path] for path in sorted(caches)]
+    frontier_seed = _split_tau(rows, "frontier_distortion", "frontier_seed_delta")
+    frontier_fold = _split_tau(rows, "frontier_distortion", "frontier_fold_delta")
+    spectral_seed = _split_tau(
+        rows, "spectral_v3_matched_margin", "spectral_v3_seed_delta")
+    spectral_fold = _split_tau(
+        rows, "spectral_v3_matched_margin", "spectral_v3_fold_delta")
+    margins = [row["frontier_null_margin"] for row in rows]
+    matched = [-row["spectral_v3_matched_margin"] for row in rows]
+    print(f"TRAIN-only gates | frontier seed/fold tau "
+          f"{frontier_seed:.3f}/{frontier_fold:.3f}, null median {_median(margins):.3f} "
+          f"({sum(x > 0 for x in margins)}/24 positive) | spectral seed/fold tau "
+          f"{spectral_seed:.3f}/{spectral_fold:.3f}, matched margin median "
+          f"{_median(matched):.3f} ({sum(x > 0 for x in matched)}/24 positive)")
+    _require(min(frontier_seed, frontier_fold, spectral_seed, spectral_fold) >= 0.5
+             and _median(margins) > 0 and sum(x > 0 for x in margins) >= 18
+             and _median(matched) >= SP_ALIGNED_GAIN_MIN
+             and sum(x > 0 for x in matched) >= 18,
+             "fleet reliability gate failed")
+    historical = {}
+    for run_dir in sorted(model_dirs):
+        path = os.path.join(run_dir, "measures.json")
+        _require(os.path.exists(path), f"missing historical cache {path}")
+        cache = json.load(open(path))
+        values = cache.get("values", {})
+        _require(cache.get("version") in LEGACY_VERSIONS
+                 and cache.get("model") == _file_id(os.path.join(run_dir, "model.pt"))
+                 and all(name in values and _finite(values[name])
+                         for name in HISTORICAL_NAMES), f"stale historical cache {path}")
+        historical[run_dir] = {name: float(values[name]) for name in HISTORICAL_NAMES}
+    return caches, historical
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", default="runs", help="Directory of run subdirectories")
     ap.add_argument("--tolerance", type=float, default=0.05,
                     help="Warn if training losses spread wider than this.")
     args = ap.parse_args()
+
+    current, historical = check_reliability(args.runs)
 
     runs = []
     for path in sorted(glob.glob(os.path.join(args.runs, "*", "result.json"))):
@@ -91,18 +253,20 @@ def main():
               f"val-loss ranking is just 'trained further', not generalization.")
 
     val_loss = [r["val_loss"] for r in runs]
-    values = {name: [] for name in MEASURES}
+    # Measures are precomputed without result.json in the process. Requiring the cache
+    # makes validation blindness physical rather than relying on function discipline.
+    values = {name: [] for name in MEASURE_NAMES}
     for run in runs:
-        ckpt = torch.load(os.path.join(run["dir"], "model.pt"), weights_only=False)
-        for name, fn in MEASURES.items():
-            values[name].append(float(fn(ckpt)))
-        del ckpt
+        for name in HISTORICAL_NAMES:
+            values[name].append(historical[run["dir"]][name])
+        for name in CURRENT_SCORE_NAMES:
+            values[name].append(current[run["dir"]][name])
 
     print(f"\n{'measure':<24} {'tau':>8} {'granulated':>11}   " +
           "  ".join(f"{a:>9}" for a in AXES))
     print("-" * (24 + 8 + 11 + 4 + 11 * len(AXES)))
     saw_nan = False
-    for name in MEASURES:
+    for name in MEASURE_NAMES:
         tau = kendall_tau(values[name], val_loss)
         per_axis, granulated = granulated_tau(runs, values[name], val_loss)
         saw_nan |= any(math.isnan(t) for t in per_axis.values())

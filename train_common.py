@@ -57,7 +57,9 @@ def _sdpa_attention(q, k, v, window_size, enable_gqa):
 def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
     """Flash Attention for training. q,k,v: (B, T, H, D)."""
     if _fa3 is not None:
-        return _fa3.flash_attn_func(q, k, v, causal=causal, window_size=window_size)
+        return _fa3.flash_attn_func(
+            q, k, v, causal=causal, window_size=window_size,
+            deterministic=True)
     q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
     enable_gqa = q.size(1) != k.size(1)
     y = _sdpa_attention(q, k, v, window_size, enable_gqa)

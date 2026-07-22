@@ -1,6 +1,7 @@
 torch==2.10
 tiktoken
 numpy
+matplotlib
 datasets
 tqdm
-kernels
+kernels==0.10.5

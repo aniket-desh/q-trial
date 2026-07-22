@@ -106,6 +106,7 @@ from the paper. They are there to show the shape of the thing and are expected t
 ## Scoring
 
 ```bash
+python run_measures.py     # TRAIN-only, cached and resumable
 python score.py
 ```
 
@@ -124,5 +125,11 @@ is reported — if it is wide, part of any correlation is just "trained further"
 | `zoo.py` | The hyperparameter grid |
 | `sweep.sh` | Runs the grid across your GPUs |
 | `measures.py` | **Your work goes here** |
+| `run_measures.py` | Computes versioned TRAIN-only measure caches |
 | `score.py` | Kendall + granulated Kendall |
 | `paths.py` | Where the data lives |
+| `plot_results.py` | Rebuilds the writeup tables and figures from scored caches |
+| `DAY1_FUNCTIONAL_REFACTORING.md` | Functional-refactoring experiments and results |
+| `DAY2_SEMANTIC_INTERFACES.md` | Cross-scale semantic-interface experiment and results |
+| `DAY3_CAUSAL_EDIT_TRANSFER.md` | Frozen causal semantic-edit transfer protocol |
+| `DAY4_REQUENTIAL_TEACHING.md` | Reconstructible teaching-code experiment and anchor falsifier |
